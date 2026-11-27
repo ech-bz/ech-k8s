@@ -58,10 +58,37 @@ impl Operator {
             + Sync
             + 'static,
     {
+        Self::run_with_controller(spec, |controller, _| controller).await
+    }
+
+    pub async fn run_with_controller<W>(
+        spec: OperatorSpec<W>,
+        configure: impl Fn(Controller<W::Crd>, &K8sClient) -> Controller<W::Crd> + Send + Sync + 'static,
+    ) -> Result<(), W::Error>
+    where
+        W: Workflow,
+        W::Crd: Resource<Scope = NamespaceResourceScope>
+            + Clone
+            + Debug
+            + Serialize
+            + DeserializeOwned
+            + Send
+            + Sync
+            + 'static,
+        <W::Crd as Resource>::DynamicType: Default + Eq + Hash + Clone + Debug + Unpin,
+        W::Error: StdError
+            + From<String>
+            + From<kube::Error>
+            + From<kube_lease_manager::LeaseManagerError>
+            + Send
+            + Sync
+            + 'static,
+    {
         let field_manager = spec.field_manager;
         let leader = spec.leader.clone();
         let health_port = spec.runtime.health_port;
         let spec = Arc::new(spec);
+        let configure = Arc::new(configure);
         let shutdown = CancellationToken::new();
         let health_task = spawn_health_server(health_port, shutdown.clone());
         spawn_signal_handler(shutdown.clone());
@@ -77,7 +104,8 @@ impl Operator {
             move |_client, shutdown| {
                 let spec = Arc::clone(&spec);
                 let k8s = k8s.clone();
-                async move { run_controller(spec, k8s, shutdown).await }
+                let configure = Arc::clone(&configure);
+                async move { run_controller(spec, k8s, shutdown, configure).await }
             },
         )
         .await;
@@ -97,6 +125,9 @@ async fn run_controller<W>(
     spec: Arc<OperatorSpec<W>>,
     k8s: K8sClient,
     shutdown: tokio_util::sync::CancellationToken,
+    configure: Arc<
+        impl Fn(Controller<W::Crd>, &K8sClient) -> Controller<W::Crd> + Send + Sync + 'static,
+    >,
 ) -> Result<(), W::Error>
 where
     W: Workflow,
@@ -119,7 +150,9 @@ where
 {
     let error_backoff = spec.runtime.error_backoff;
 
-    Controller::new(k8s.all::<W::Crd>().into_inner(), watcher::Config::default())
+    let controller = Controller::new(k8s.all::<W::Crd>().into_inner(), watcher::Config::default());
+
+    configure(controller, &k8s)
         .graceful_shutdown_on(shutdown.clone().cancelled_owned())
         .run(
             move |cr, ctl| {
